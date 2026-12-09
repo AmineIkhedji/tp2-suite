@@ -6,6 +6,8 @@ const multer = require("multer");
 const { Sequelize, Op, UniqueConstraintError } = require("sequelize");
 const definirModeles = require("./models");
 const seedDatabase = require("./seeders/seedDatabase");
+const createBouquetRouter = require("./routes/bouquetRouter");
+const { lireBouquet } = require("./controllers/bouquetController");
 
 function utilisateurPublic(utilisateur) {
   return utilisateur
@@ -18,58 +20,12 @@ function utilisateurPublic(utilisateur) {
     : null;
 }
 
-async function lireBouquet(id, utilisateurId, models) {
-  const { Bouquet, BouquetLike, Fleur } = models;
-  const bouquet = await Bouquet.findByPk(id, {
-    attributes: ["id", "nom", "description", "prix", "image_mime_type"],
-    include: [
-      {
-        model: Fleur,
-        as: "fleurs",
-        attributes: ["id", "nom", "description", "prix_unitaire"],
-        through: { attributes: ["quantite"] },
-      },
-    ],
-  });
-  if (!bouquet) {
-    return null;
-  }
-
-  const [totalLikes, likeUtilisateur] = await Promise.all([
-    BouquetLike.count({ where: { bouquet_id: id } }),
-    utilisateurId
-      ? BouquetLike.findOne({
-          where: { bouquet_id: id, utilisateur_id: utilisateurId },
-        })
-      : null,
-  ]);
-  const donnees = bouquet.get({ plain: true });
-
-  return {
-    id: donnees.id,
-    nom: donnees.nom,
-    description: donnees.description,
-    prix: donnees.prix,
-    imageUrl: donnees.image_mime_type ? `/api/bouquets/${id}/image` : null,
-    totalLikes,
-    liked: Boolean(likeUtilisateur),
-    fleurs: donnees.fleurs.map((fleur) => ({
-      id: fleur.id,
-      nom: fleur.nom,
-      description: fleur.description,
-      prix_unitaire: fleur.prix_unitaire,
-      quantite: fleur.BouquetFleur.quantite,
-    })),
-  };
-}
-
 function createApplication(models, sequelize) {
   const {
     Bouquet,
     Fleur,
     User,
     BouquetFleur,
-    BouquetLike,
     Achat,
     AchatBouquet,
     BrouillonBouquet,
@@ -89,6 +45,7 @@ function createApplication(models, sequelize) {
   });
   app.use(cors());
   app.use(express.json());
+  app.use("/api/bouquets", createBouquetRouter({ models, sequelize }));
 
   async function employeConnecte(utilisateurId) {
     if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
@@ -504,172 +461,12 @@ function createApplication(models, sequelize) {
     );
   });
 
-  app.get("/api/bouquets", async (req, res) => {
-    const utilisateurId =
-      req.query.utilisateurId === undefined ? null : Number(req.query.utilisateurId);
-    if (
-      utilisateurId !== null &&
-      (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1)
-    ) {
-      return res.status(400).json({ erreur: "Identifiant utilisateur invalide." });
-    }
-    const bouquets = await Bouquet.findAll({ attributes: ["id"], order: [["id", "ASC"]] });
-    res.json(
-      await Promise.all(
-        bouquets.map((bouquet) => lireBouquet(bouquet.id, utilisateurId, models))
-      )
-    );
-  });
-
-  app.get("/api/bouquets/:id/likes", async (req, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isSafeInteger(id) || id < 1) {
-      return res.status(400).json({ erreur: "Identifiant de bouquet invalide." });
-    }
-
-    const bouquet = await Bouquet.findByPk(id, {
-      attributes: ["id"],
-      include: [
-        {
-          model: User,
-          as: "utilisateursQuiAiment",
-          attributes: ["id", "nom_complet"],
-          through: { attributes: [] },
-        },
-      ],
-      order: [[{ model: User, as: "utilisateursQuiAiment" }, "nom_complet", "ASC"]],
-    });
-    if (!bouquet) {
-      return res.status(404).json({ erreur: "Bouquet introuvable." });
-    }
-
-    res.json(
-      bouquet.utilisateursQuiAiment.map(({ id: utilisateurId, nom_complet }) => ({
-        id: utilisateurId,
-        nom_complet,
-      }))
-    );
-  });
-
-  app.get("/api/bouquets/:id/image", async (req, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isSafeInteger(id) || id < 1) {
-      return res.status(400).json({ erreur: "Identifiant de bouquet invalide." });
-    }
-    const bouquet = await Bouquet.findByPk(id, {
-      attributes: ["image_data", "image_mime_type"],
-    });
-    if (!bouquet?.image_data || !bouquet.image_mime_type) {
-      return res.status(404).json({ erreur: "Image de bouquet introuvable." });
-    }
-    res.type(bouquet.image_mime_type).send(bouquet.image_data);
-  });
-
   app.get("/api/fleurs", async (req, res) => {
     const fleurs = await Fleur.findAll({
       attributes: ["id", "nom", "description", "prix_unitaire"],
       order: [["nom", "ASC"]],
     });
     res.json(fleurs);
-  });
-
-  app.post("/api/bouquets", async (req, res) => {
-    const { nom, description, prix, fleurs } = req.body || {};
-    if (
-      typeof nom !== "string" ||
-      !nom.trim() ||
-      typeof description !== "string" ||
-      !description.trim() ||
-      !Number.isFinite(prix) ||
-      prix < 0 ||
-      !Array.isArray(fleurs) ||
-      fleurs.length === 0
-    ) {
-      return res.status(400).json({ erreur: "Informations du bouquet invalides." });
-    }
-
-    const composition = new Map();
-    for (const element of fleurs) {
-      if (
-        !element ||
-        typeof element !== "object" ||
-        !Number.isSafeInteger(element.fleurId) ||
-        element.fleurId < 1 ||
-        !Number.isSafeInteger(element.quantite) ||
-        element.quantite < 1
-      ) {
-        return res.status(400).json({ erreur: "Composition du bouquet invalide." });
-      }
-      composition.set(
-        element.fleurId,
-        (composition.get(element.fleurId) || 0) + element.quantite
-      );
-    }
-
-    const fleursEnBase = await Fleur.findAll({
-      where: { id: { [Op.in]: [...composition.keys()] } },
-      attributes: ["id"],
-    });
-    if (fleursEnBase.length !== composition.size) {
-      return res.status(400).json({ erreur: "Une ou plusieurs fleurs sont inconnues." });
-    }
-
-    const id = await sequelize.transaction(async (transaction) => {
-      const bouquet = await Bouquet.create(
-        { nom: nom.trim(), description: description.trim(), prix },
-        { transaction }
-      );
-      for (const [fleurId, quantite] of composition) {
-        await BouquetFleur.create(
-          { bouquet_id: bouquet.id, fleur_id: fleurId, quantite },
-          { transaction }
-        );
-      }
-      return bouquet.id;
-    });
-    res.status(201).json(await lireBouquet(id, null, models));
-  });
-
-  app.get("/like", async (req, res) => {
-    const id = Number(req.query.id);
-    const utilisateurId = Number(req.query.utilisateurId);
-    const likedParametre = req.query.liked;
-    if (!Number.isSafeInteger(id) || id < 1) {
-      return res.status(400).json({ erreur: "Identifiant de bouquet invalide." });
-    }
-    if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
-      return res.status(400).json({ erreur: "Identifiant utilisateur invalide." });
-    }
-
-    let liked = true;
-    if (likedParametre !== undefined) {
-      if (!["true", "false", "1", "0"].includes(likedParametre)) {
-        return res.status(400).json({ erreur: "Valeur du like invalide." });
-      }
-      liked = likedParametre === "true" || likedParametre === "1";
-    }
-
-    const utilisateur = await User.findOne({
-      where: { id: utilisateurId, login: true },
-    });
-    if (!utilisateur) {
-      return res.status(401).json({ erreur: "Connectez-vous pour modifier un like." });
-    }
-    if (!(await Bouquet.findByPk(id))) {
-      return res.status(404).json({ erreur: "Bouquet introuvable." });
-    }
-
-    if (liked) {
-      await BouquetLike.findOrCreate({
-        where: { utilisateur_id: utilisateurId, bouquet_id: id },
-        defaults: { utilisateur_id: utilisateurId, bouquet_id: id },
-      });
-    } else {
-      await BouquetLike.destroy({
-        where: { utilisateur_id: utilisateurId, bouquet_id: id },
-      });
-    }
-    res.json(await lireBouquet(id, utilisateurId, models));
   });
 
   app.use((erreur, req, res, next) => {

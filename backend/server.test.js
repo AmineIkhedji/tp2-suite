@@ -33,6 +33,14 @@ async function creerUtilisateur(url, nomComplet) {
   return reponse.json();
 }
 
+async function definirLike(url, bouquetId, utilisateurId, liked) {
+  return fetch(`${url}/api/bouquets/${bouquetId}/likes`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ utilisateurId, liked }),
+  });
+}
+
 test("les modèles Sequelize exposent les associations du domaine", async (t) => {
   const { models } = await demarrerServeur(t);
   assert.equal(models.Bouquet.associations.fleurs.associationType, "BelongsToMany");
@@ -101,8 +109,11 @@ test("les bouquets initiaux incluent composition et likes", async (t) => {
   );
   assert.equal(bouquets[3].fleurs.length, 2);
 
-  const reponseLike = await fetch(
-    `${url}/like?id=${bouquets[0].id}&liked=true&utilisateurId=${utilisateur.id}`
+  const reponseLike = await definirLike(
+    url,
+    bouquets[0].id,
+    utilisateur.id,
+    true
   );
   const bouquetAime = await reponseLike.json();
   assert.equal(reponseLike.status, 200);
@@ -115,17 +126,7 @@ test("les likes sont uniques par utilisateur et le compteur est partagé", async
   const camille = await creerUtilisateur(url, "Camille Test");
   const sam = await creerUtilisateur(url, "Sam Test");
 
-  await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nomComplet: camille.nom_complet,
-      motDePasse: "tp-password",
-    }),
-  });
-  const premierLike = await fetch(
-    `${url}/like?id=1&liked=true&utilisateurId=${camille.id}`
-  );
+  const premierLike = await definirLike(url, 1, camille.id, true);
   assert.equal((await premierLike.json()).totalLikes, 2);
 
   const likesDeSam = await fetch(
@@ -135,30 +136,10 @@ test("les likes sont uniques par utilisateur et le compteur est partagé", async
   assert.equal(bouquetVuParSam.liked, false);
   assert.equal(bouquetVuParSam.totalLikes, 2);
 
-  await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nomComplet: sam.nom_complet,
-      motDePasse: "tp-password",
-    }),
-  });
-  const deuxiemeLike = await fetch(
-    `${url}/like?id=1&liked=true&utilisateurId=${sam.id}`
-  );
+  const deuxiemeLike = await definirLike(url, 1, sam.id, true);
   assert.equal((await deuxiemeLike.json()).totalLikes, 3);
 
-  await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nomComplet: camille.nom_complet,
-      motDePasse: "tp-password",
-    }),
-  });
-  const retraitLike = await fetch(
-    `${url}/like?id=1&liked=false&utilisateurId=${camille.id}`
-  );
+  const retraitLike = await definirLike(url, 1, camille.id, false);
   const resultatRetrait = await retraitLike.json();
   assert.equal(resultatRetrait.liked, false);
   assert.equal(resultatRetrait.totalLikes, 2);
@@ -186,6 +167,18 @@ test("la liste des likes valide l'identifiant du bouquet", async (t) => {
 
   assert.equal(identifiantInvalide.status, 400);
   assert.equal(bouquetInconnu.status, 404);
+});
+
+test("les likes ne nécessitent pas une session utilisateur", async (t) => {
+  const { url, models } = await demarrerServeur(t);
+  const utilisateur = await creerUtilisateur(url, "Utilisateur hors session");
+  await models.User.update({ login: false }, { where: { id: utilisateur.id } });
+
+  const reponse = await definirLike(url, 2, utilisateur.id, true);
+  const bouquetModifie = await reponse.json();
+
+  assert.equal(reponse.status, 200);
+  assert.equal(bouquetModifie.liked, true);
 });
 
 test("les utilisateurs s'inscrivent, se connectent et se déconnectent", async (t) => {
@@ -283,6 +276,66 @@ test("la création enregistre le bouquet et ses fleurs via Sequelize", async (t)
     }),
   });
   assert.equal(reponseInvalide.status, 400);
+});
+
+test("le routeur gère la lecture, la modification et la suppression d'un bouquet", async (t) => {
+  const { url, models } = await demarrerServeur(t);
+  const fleurs = await (await fetch(`${url}/api/fleurs`)).json();
+  const rose = fleurs.find((fleur) => fleur.nom === "Rose");
+  const tulipe = fleurs.find((fleur) => fleur.nom === "Tulipe");
+  const creation = await fetch(`${url}/api/bouquets`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      nom: "Bouquet CRUD",
+      description: "Avant modification",
+      prix: 15,
+      fleurs: [{ fleurId: rose.id, quantite: 2 }],
+    }),
+  });
+  const cree = await creation.json();
+
+  const modification = await fetch(`${url}/api/bouquets/${cree.id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      nom: "Bouquet modifié",
+      description: "Après modification",
+      prix: 20,
+      fleurs: [{ fleurId: tulipe.id, quantite: 3 }],
+    }),
+  });
+  const modifie = await modification.json();
+  assert.equal(modification.status, 200);
+  assert.equal(modifie.nom, "Bouquet modifié");
+  assert.equal(modifie.fleurs.length, 1);
+  assert.equal(modifie.fleurs[0].nom, "Tulipe");
+  assert.equal(modifie.fleurs[0].quantite, 3);
+
+  const lecture = await fetch(`${url}/api/bouquets/${cree.id}`);
+  assert.equal((await lecture.json()).description, "Après modification");
+  assert.deepEqual(
+    await (await fetch(`${url}/api/bouquets/1/likes/count`)).json(),
+    { totalLikes: 1 }
+  );
+
+  const suppression = await fetch(`${url}/api/bouquets/${cree.id}`, {
+    method: "DELETE",
+  });
+  assert.equal(suppression.status, 204);
+  assert.equal(await models.Bouquet.findByPk(cree.id), null);
+  assert.equal(
+    await models.BouquetFleur.count({ where: { bouquet_id: cree.id } }),
+    0
+  );
+});
+
+test("la suppression préserve les bouquets référencés par les achats", async (t) => {
+  const { url } = await demarrerServeur(t);
+  const reponse = await fetch(`${url}/api/bouquets/1`, { method: "DELETE" });
+
+  assert.equal(reponse.status, 409);
+  assert.match((await reponse.json()).erreur, /historique d'achats/);
 });
 
 test("une transaction datée enregistre plusieurs bouquets et leurs quantités", async (t) => {
