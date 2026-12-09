@@ -1,0 +1,51 @@
+const jwt = require("jsonwebtoken");
+
+function utilisateurPublic(utilisateur) {
+  return {
+    id: utilisateur.id,
+    nom_complet: utilisateur.nom_complet,
+    role: utilisateur.role,
+  };
+}
+
+function createUserController({ models, jwtSecret }) {
+  return {
+    async authentifier(req, res) {
+      const { login, password } = req.body || {};
+      if (
+        typeof login !== "string" ||
+        !login.trim() ||
+        typeof password !== "string" ||
+        !password
+      ) {
+        return res.status(400).json({ erreur: "Login et mot de passe obligatoires." });
+      }
+
+      const utilisateur = await models.User.findOne({
+        where: { nom_complet: login.trim() },
+      });
+      if (!utilisateur || utilisateur.mot_de_passe !== password) {
+        return res.status(401).json({ erreur: "Login ou mot de passe incorrect." });
+      }
+
+      const token = jwt.sign(
+        { sub: String(utilisateur.id), version: utilisateur.token_version },
+        jwtSecret,
+        { expiresIn: "2h" }
+      );
+      res.json({ token, utilisateur: utilisateurPublic(utilisateur) });
+    },
+
+    profil(req, res) {
+      res.json(utilisateurPublic(req.authUser));
+    },
+
+    async deconnecter(req, res) {
+      await req.authUser.increment("token_version");
+      await req.authUser.update({ login: false });
+      res.json({ ok: true });
+    },
+  };
+}
+
+module.exports = createUserController;

@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
@@ -8,6 +9,8 @@ const definirModeles = require("./models");
 const seedDatabase = require("./seeders/seedDatabase");
 const createBouquetRouter = require("./routes/bouquetRouter");
 const { lireBouquet } = require("./controllers/bouquetController");
+const createAuthentification = require("./middleware/authentification");
+const createUserRouter = require("./routes/userRouter");
 
 function utilisateurPublic(utilisateur) {
   return utilisateur
@@ -20,7 +23,7 @@ function utilisateurPublic(utilisateur) {
     : null;
 }
 
-function createApplication(models, sequelize) {
+function createApplication(models, sequelize, jwtSecret) {
   const {
     Bouquet,
     Fleur,
@@ -31,6 +34,7 @@ function createApplication(models, sequelize) {
     BrouillonBouquet,
   } = models;
   const app = express();
+  const authentification = createAuthentification({ User, jwtSecret });
   const uploadImage = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 5 * 1024 * 1024 },
@@ -45,20 +49,27 @@ function createApplication(models, sequelize) {
   });
   app.use(cors());
   app.use(express.json());
-  app.use("/api/bouquets", createBouquetRouter({ models, sequelize }));
+  app.use(
+    "/api/bouquets",
+    authentification.facultative,
+    createBouquetRouter({ models, sequelize, authentification })
+  );
+  app.use("/api/user", createUserRouter({ models, jwtSecret, authentification }));
 
-  async function employeConnecte(utilisateurId) {
+  function employeConnecte(req, utilisateurId) {
+    if (!req.authUser) {
+      return { erreur: "Authentification requise.", statut: 401 };
+    }
     if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
       return { erreur: "Identifiant utilisateur invalide.", statut: 400 };
     }
-    const utilisateur = await User.findByPk(utilisateurId);
-    if (!utilisateur || !utilisateur.login) {
-      return { erreur: "Connectez-vous avec un compte employé.", statut: 401 };
+    if (req.authUser.id !== utilisateurId) {
+      return { erreur: "Accès interdit à ce compte.", statut: 403 };
     }
-    if (utilisateur.role !== "employe") {
+    if (req.authUser.role !== "employe") {
       return { erreur: "Cette fonctionnalité est réservée aux employés.", statut: 403 };
     }
-    return { utilisateur };
+    return { utilisateur: req.authUser };
   }
 
   function lireComposition(valeur) {
@@ -154,17 +165,16 @@ function createApplication(models, sequelize) {
     return { brouillon };
   }
 
-  app.get("/api/session", async (req, res) => {
-    const utilisateur = await User.findOne({
-      where: { login: true },
-      attributes: ["id", "nom_complet", "login", "role"],
-    });
-    res.json(utilisateurPublic(utilisateur));
+  app.get("/api/session", authentification.facultative, async (req, res) => {
+    res.json(utilisateurPublic(req.authUser));
   });
 
-  app.get("/api/backoffice/brouillons/:utilisateurId", async (req, res) => {
+  app.get(
+    "/api/backoffice/brouillons/:utilisateurId",
+    authentification.requise,
+    async (req, res) => {
     const utilisateurId = Number(req.params.utilisateurId);
-    const acces = await employeConnecte(utilisateurId);
+    const acces = employeConnecte(req, utilisateurId);
     if (acces.erreur) {
       return res.status(acces.statut).json({ erreur: acces.erreur });
     }
@@ -172,13 +182,15 @@ function createApplication(models, sequelize) {
       where: { utilisateur_id: utilisateurId },
     });
     res.json({ brouillon: brouillon ? brouillonPublic(brouillon) : null });
-  });
+    }
+  );
 
   app.get(
     "/api/backoffice/brouillons/:utilisateurId/image",
+    authentification.requise,
     async (req, res) => {
       const utilisateurId = Number(req.params.utilisateurId);
-      const acces = await employeConnecte(utilisateurId);
+      const acces = employeConnecte(req, utilisateurId);
       if (acces.erreur) {
         return res.status(acces.statut).json({ erreur: acces.erreur });
       }
@@ -195,10 +207,11 @@ function createApplication(models, sequelize) {
 
   app.post(
     "/api/backoffice/brouillons",
+    authentification.requise,
     uploadImage.single("image"),
     async (req, res) => {
       const utilisateurId = Number(req.body.utilisateurId);
-      const acces = await employeConnecte(utilisateurId);
+      const acces = employeConnecte(req, utilisateurId);
       if (acces.erreur) {
         return res.status(acces.statut).json({ erreur: acces.erreur });
       }
@@ -212,10 +225,11 @@ function createApplication(models, sequelize) {
 
   app.post(
     "/api/backoffice/brouillons/:utilisateurId/finaliser",
+    authentification.requise,
     uploadImage.single("image"),
     async (req, res) => {
       const utilisateurId = Number(req.params.utilisateurId);
-      const acces = await employeConnecte(utilisateurId);
+      const acces = employeConnecte(req, utilisateurId);
       if (acces.erreur) {
         return res.status(acces.statut).json({ erreur: acces.erreur });
       }
@@ -263,7 +277,7 @@ function createApplication(models, sequelize) {
         await brouillon.destroy({ transaction });
         return bouquet.id;
       });
-      res.status(201).json(await lireBouquet(id, null, models));
+      res.status(201).json(await lireBouquet(id, utilisateurId, models));
     }
   );
 
@@ -334,22 +348,14 @@ function createApplication(models, sequelize) {
     res.json({ ok: true });
   });
 
-  app.post("/api/transactions", async (req, res) => {
-    const { utilisateurId, bouquets } = req.body || {};
+  app.post("/api/transactions", authentification.requise, async (req, res) => {
+    const utilisateurId = req.authUser.id;
+    const { bouquets } = req.body || {};
     if (
-      !Number.isSafeInteger(utilisateurId) ||
-      utilisateurId < 1 ||
       !Array.isArray(bouquets) ||
       bouquets.length === 0
     ) {
       return res.status(400).json({ erreur: "Utilisateur et bouquets obligatoires." });
-    }
-
-    const utilisateur = await User.findOne({
-      where: { id: utilisateurId, login: true },
-    });
-    if (!utilisateur) {
-      return res.status(401).json({ erreur: "Connectez-vous pour effectuer un achat." });
     }
 
     const quantites = new Map();
@@ -417,18 +423,16 @@ function createApplication(models, sequelize) {
     });
   });
 
-  app.get("/api/utilisateurs/:utilisateurId/achats", async (req, res) => {
+  app.get(
+    "/api/utilisateurs/:utilisateurId/achats",
+    authentification.requise,
+    async (req, res) => {
     const utilisateurId = Number(req.params.utilisateurId);
     if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
       return res.status(400).json({ erreur: "Identifiant utilisateur invalide." });
     }
-
-    const utilisateur = await User.findOne({
-      where: { id: utilisateurId, login: true },
-      attributes: ["id"],
-    });
-    if (!utilisateur) {
-      return res.status(401).json({ erreur: "Connectez-vous pour consulter vos achats." });
+    if (req.authUser.id !== utilisateurId) {
+      return res.status(403).json({ erreur: "Accès interdit à cet historique." });
     }
 
     const achats = await Achat.findAll({
@@ -459,11 +463,14 @@ function createApplication(models, sequelize) {
         })),
       }))
     );
-  });
+    }
+  );
 
-  app.get("/api/fleurs", async (req, res) => {
+  app.get("/api/fleurs", authentification.facultative, async (req, res) => {
     const fleurs = await Fleur.findAll({
-      attributes: ["id", "nom", "description", "prix_unitaire"],
+      attributes: req.authUser
+        ? ["id", "nom", "description", "prix_unitaire"]
+        : ["id", "nom", "description"],
       order: [["nom", "ASC"]],
     });
     res.json(fleurs);
@@ -503,7 +510,14 @@ async function ajouterColonnesManquantes(sequelize, tableName, colonnes) {
 
 async function createApp({
   dbPath = path.join(__dirname, "data", "bouquets.sqlite"),
+  jwtSecret = process.env.JWT_SECRET,
 } = {}) {
+  if (!jwtSecret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("JWT_SECRET doit être défini en production.");
+    }
+    jwtSecret = crypto.randomBytes(32).toString("hex");
+  }
   if (dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
@@ -523,6 +537,11 @@ async function createApp({
       allowNull: false,
       defaultValue: "client",
     },
+    token_version: {
+      type: Sequelize.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
   });
   await ajouterColonnesManquantes(sequelize, "bouquets", {
     image_data: { type: Sequelize.BLOB, allowNull: true },
@@ -530,7 +549,11 @@ async function createApp({
   });
   await seedDatabase(models);
 
-  return { app: createApplication(models, sequelize), sequelize, models };
+  return {
+    app: createApplication(models, sequelize, jwtSecret),
+    sequelize,
+    models,
+  };
 }
 
 if (require.main === module) {

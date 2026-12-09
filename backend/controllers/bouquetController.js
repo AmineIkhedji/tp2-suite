@@ -44,26 +44,20 @@ function normaliserBouquet(donnees) {
   };
 }
 
-function lireUtilisateurId(valeur) {
-  if (valeur === undefined) {
-    return { utilisateurId: null };
-  }
-  const utilisateurId = Number(valeur);
-  if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
-    return { erreur: "Identifiant utilisateur invalide." };
-  }
-  return { utilisateurId };
-}
-
 async function lireBouquet(id, utilisateurId, models) {
   const { Bouquet, BouquetLike, Fleur } = models;
+  const authentifie = Boolean(utilisateurId);
   const bouquet = await Bouquet.findByPk(id, {
-    attributes: ["id", "nom", "description", "prix", "image_mime_type"],
+    attributes: authentifie
+      ? ["id", "nom", "description", "prix", "image_mime_type"]
+      : ["id", "nom", "description", "image_mime_type"],
     include: [
       {
         model: Fleur,
         as: "fleurs",
-        attributes: ["id", "nom", "description", "prix_unitaire"],
+        attributes: authentifie
+          ? ["id", "nom", "description", "prix_unitaire"]
+          : ["id", "nom", "description"],
         through: { attributes: ["quantite"] },
       },
     ],
@@ -72,29 +66,27 @@ async function lireBouquet(id, utilisateurId, models) {
     return null;
   }
 
-  const [totalLikes, likeUtilisateur] = await Promise.all([
-    BouquetLike.count({ where: { bouquet_id: id } }),
-    utilisateurId
-      ? BouquetLike.findOne({
+  const [totalLikes, likeUtilisateur] = authentifie
+    ? await Promise.all([
+        BouquetLike.count({ where: { bouquet_id: id } }),
+        BouquetLike.findOne({
           where: { bouquet_id: id, utilisateur_id: utilisateurId },
         })
-      : null,
-  ]);
+      ])
+    : [null, null];
   const donnees = bouquet.get({ plain: true });
 
   return {
     id: donnees.id,
     nom: donnees.nom,
     description: donnees.description,
-    prix: donnees.prix,
+    ...(authentifie ? { prix: donnees.prix, totalLikes, liked: Boolean(likeUtilisateur) } : {}),
     imageUrl: donnees.image_mime_type ? `/api/bouquets/${id}/image` : null,
-    totalLikes,
-    liked: Boolean(likeUtilisateur),
     fleurs: donnees.fleurs.map((fleur) => ({
       id: fleur.id,
       nom: fleur.nom,
       description: fleur.description,
-      prix_unitaire: fleur.prix_unitaire,
+      ...(authentifie ? { prix_unitaire: fleur.prix_unitaire } : {}),
       quantite: fleur.BouquetFleur.quantite,
     })),
   };
@@ -113,18 +105,15 @@ function createBouquetController({ models, sequelize }) {
 
   return {
     async lister(req, res) {
-      const { utilisateurId, erreur } = lireUtilisateurId(req.query.utilisateurId);
-      if (erreur) {
-        return res.status(400).json({ erreur });
-      }
-
       const bouquets = await Bouquet.findAll({
         attributes: ["id"],
         order: [["id", "ASC"]],
       });
       res.json(
         await Promise.all(
-          bouquets.map(({ id }) => lireBouquet(id, utilisateurId, models))
+          bouquets.map(({ id }) =>
+            lireBouquet(id, req.authUser?.id, models)
+          )
         )
       );
     },
@@ -134,11 +123,7 @@ function createBouquetController({ models, sequelize }) {
       if (!Number.isSafeInteger(id) || id < 1) {
         return res.status(400).json({ erreur: "Identifiant de bouquet invalide." });
       }
-      const { utilisateurId, erreur } = lireUtilisateurId(req.query.utilisateurId);
-      if (erreur) {
-        return res.status(400).json({ erreur });
-      }
-      const bouquet = await lireBouquet(id, utilisateurId, models);
+      const bouquet = await lireBouquet(id, req.authUser?.id, models);
       if (!bouquet) {
         return res.status(404).json({ erreur: "Bouquet introuvable." });
       }
@@ -175,7 +160,7 @@ function createBouquetController({ models, sequelize }) {
         );
         return bouquet.id;
       });
-      res.status(201).json(await lireBouquet(id, null, models));
+      res.status(201).json(await lireBouquet(id, req.authUser.id, models));
     },
 
     async modifier(req, res) {
@@ -219,7 +204,7 @@ function createBouquetController({ models, sequelize }) {
           { transaction }
         );
       });
-      res.json(await lireBouquet(id, null, models));
+      res.json(await lireBouquet(id, req.authUser.id, models));
     },
 
     async supprimer(req, res) {
@@ -304,13 +289,10 @@ function createBouquetController({ models, sequelize }) {
 
     async definirLike(req, res) {
       const id = Number(req.params.id);
-      const utilisateurId = Number(req.body?.utilisateurId);
+      const utilisateurId = req.authUser.id;
       const { liked } = req.body || {};
       if (!Number.isSafeInteger(id) || id < 1) {
         return res.status(400).json({ erreur: "Identifiant de bouquet invalide." });
-      }
-      if (!Number.isSafeInteger(utilisateurId) || utilisateurId < 1) {
-        return res.status(400).json({ erreur: "Identifiant utilisateur invalide." });
       }
       if (typeof liked !== "boolean") {
         return res.status(400).json({ erreur: "Valeur du like invalide." });
@@ -318,10 +300,6 @@ function createBouquetController({ models, sequelize }) {
       if (!(await Bouquet.findByPk(id, { attributes: ["id"] }))) {
         return res.status(404).json({ erreur: "Bouquet introuvable." });
       }
-      if (!(await User.findByPk(utilisateurId, { attributes: ["id"] }))) {
-        return res.status(404).json({ erreur: "Utilisateur introuvable." });
-      }
-
       if (liked) {
         await BouquetLike.findOrCreate({
           where: { utilisateur_id: utilisateurId, bouquet_id: id },

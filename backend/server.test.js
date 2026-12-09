@@ -33,11 +33,27 @@ async function creerUtilisateur(url, nomComplet) {
   return reponse.json();
 }
 
-async function definirLike(url, bouquetId, utilisateurId, liked) {
+async function authentifier(url, login, password = "tp-password") {
+  const reponse = await fetch(`${url}/api/user`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ login, password }),
+  });
+  return { reponse, session: await reponse.json() };
+}
+
+function entetesJwt(token, json = false) {
+  return {
+    ...(json ? { "Content-Type": "application/json" } : {}),
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+async function definirLike(url, bouquetId, token, liked) {
   return fetch(`${url}/api/bouquets/${bouquetId}/likes`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ utilisateurId, liked }),
+    headers: entetesJwt(token, true),
+    body: JSON.stringify({ liked }),
   });
 }
 
@@ -82,8 +98,10 @@ test("les données de test remplissent chaque table sans écraser les données",
 test("les bouquets initiaux incluent composition et likes", async (t) => {
   const { url } = await demarrerServeur(t);
   const utilisateur = await creerUtilisateur(url, "Camille Test");
+  const { session } = await authentifier(url, utilisateur.nom_complet);
   const reponse = await fetch(
-    `${url}/api/bouquets?utilisateurId=${utilisateur.id}`
+    `${url}/api/bouquets`,
+    { headers: entetesJwt(session.token) }
   );
   const bouquets = await reponse.json();
 
@@ -109,12 +127,7 @@ test("les bouquets initiaux incluent composition et likes", async (t) => {
   );
   assert.equal(bouquets[3].fleurs.length, 2);
 
-  const reponseLike = await definirLike(
-    url,
-    bouquets[0].id,
-    utilisateur.id,
-    true
-  );
+  const reponseLike = await definirLike(url, bouquets[0].id, session.token, true);
   const bouquetAime = await reponseLike.json();
   assert.equal(reponseLike.status, 200);
   assert.equal(bouquetAime.liked, true);
@@ -125,21 +138,24 @@ test("les likes sont uniques par utilisateur et le compteur est partagé", async
   const { url } = await demarrerServeur(t);
   const camille = await creerUtilisateur(url, "Camille Test");
   const sam = await creerUtilisateur(url, "Sam Test");
+  const sessionCamille = (await authentifier(url, camille.nom_complet)).session;
+  const sessionSam = (await authentifier(url, sam.nom_complet)).session;
 
-  const premierLike = await definirLike(url, 1, camille.id, true);
+  const premierLike = await definirLike(url, 1, sessionCamille.token, true);
   assert.equal((await premierLike.json()).totalLikes, 2);
 
   const likesDeSam = await fetch(
-    `${url}/api/bouquets?utilisateurId=${sam.id}`
+    `${url}/api/bouquets`,
+    { headers: entetesJwt(sessionSam.token) }
   );
   const bouquetVuParSam = (await likesDeSam.json())[0];
   assert.equal(bouquetVuParSam.liked, false);
   assert.equal(bouquetVuParSam.totalLikes, 2);
 
-  const deuxiemeLike = await definirLike(url, 1, sam.id, true);
+  const deuxiemeLike = await definirLike(url, 1, sessionSam.token, true);
   assert.equal((await deuxiemeLike.json()).totalLikes, 3);
 
-  const retraitLike = await definirLike(url, 1, camille.id, false);
+  const retraitLike = await definirLike(url, 1, sessionCamille.token, false);
   const resultatRetrait = await retraitLike.json();
   assert.equal(resultatRetrait.liked, false);
   assert.equal(resultatRetrait.totalLikes, 2);
@@ -147,7 +163,10 @@ test("les likes sont uniques par utilisateur et le compteur est partagé", async
 
 test("la liste des likes renvoie les noms des utilisateurs sans données sensibles", async (t) => {
   const { url } = await demarrerServeur(t);
-  const reponse = await fetch(`${url}/api/bouquets/1/likes`);
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const reponse = await fetch(`${url}/api/bouquets/1/likes`, {
+    headers: entetesJwt(session.token),
+  });
   const utilisateursLikes = await reponse.json();
 
   assert.equal(reponse.status, 200);
@@ -162,23 +181,26 @@ test("la liste des likes renvoie les noms des utilisateurs sans données sensibl
 
 test("la liste des likes valide l'identifiant du bouquet", async (t) => {
   const { url } = await demarrerServeur(t);
-  const identifiantInvalide = await fetch(`${url}/api/bouquets/invalide/likes`);
-  const bouquetInconnu = await fetch(`${url}/api/bouquets/999/likes`);
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const headers = entetesJwt(session.token);
+  const identifiantInvalide = await fetch(`${url}/api/bouquets/invalide/likes`, {
+    headers,
+  });
+  const bouquetInconnu = await fetch(`${url}/api/bouquets/999/likes`, { headers });
 
   assert.equal(identifiantInvalide.status, 400);
   assert.equal(bouquetInconnu.status, 404);
 });
 
-test("les likes ne nécessitent pas une session utilisateur", async (t) => {
-  const { url, models } = await demarrerServeur(t);
-  const utilisateur = await creerUtilisateur(url, "Utilisateur hors session");
-  await models.User.update({ login: false }, { where: { id: utilisateur.id } });
+test("les likes exigent un JWT valide", async (t) => {
+  const { url } = await demarrerServeur(t);
+  const reponse = await fetch(`${url}/api/bouquets/2/likes`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ liked: true }),
+  });
 
-  const reponse = await definirLike(url, 2, utilisateur.id, true);
-  const bouquetModifie = await reponse.json();
-
-  assert.equal(reponse.status, 200);
-  assert.equal(bouquetModifie.liked, true);
+  assert.equal(reponse.status, 401);
 });
 
 test("les utilisateurs s'inscrivent, se connectent et se déconnectent", async (t) => {
@@ -204,17 +226,34 @@ test("les utilisateurs s'inscrivent, se connectent et se déconnectent", async (
     }),
   });
   assert.equal(connexionIncorrecte.status, 401);
+});
 
-  const connexion = await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nomComplet: "Morgan Test",
-      motDePasse: "tp-password",
-    }),
+test("l'API user émet, vérifie et révoque un JWT", async (t) => {
+  const { url } = await demarrerServeur(t);
+  const { reponse, session } = await authentifier(
+    url,
+    "Client Démo",
+    "tp2-demo"
+  );
+  assert.equal(reponse.status, 200);
+  assert.equal(session.utilisateur.nom_complet, "Client Démo");
+  assert.equal(typeof session.token, "string");
+
+  const profil = await fetch(`${url}/api/user`, {
+    headers: entetesJwt(session.token),
   });
-  assert.equal(connexion.status, 200);
-  assert.equal((await connexion.json()).login, true);
+  assert.equal((await profil.json()).nom_complet, "Client Démo");
+
+  const deconnexion = await fetch(`${url}/api/user/logout`, {
+    method: "POST",
+    headers: entetesJwt(session.token, true),
+    body: "{}",
+  });
+  assert.equal(deconnexion.status, 200);
+  const profilApresDeconnexion = await fetch(`${url}/api/user`, {
+    headers: entetesJwt(session.token),
+  });
+  assert.equal(profilApresDeconnexion.status, 401);
 });
 
 test("la session anonyme renvoie un JSON null valide", async (t) => {
@@ -226,30 +265,49 @@ test("la session anonyme renvoie un JSON null valide", async (t) => {
   assert.equal(await reponse.json(), null);
 });
 
-test("les fleurs exposent leur nom, description et prix unitaire", async (t) => {
+test("les fleurs ne révèlent leurs prix qu'avec un JWT", async (t) => {
   const { url } = await demarrerServeur(t);
-  const reponse = await fetch(`${url}/api/fleurs`);
-  const fleurs = await reponse.json();
+  const fleursPubliques = await (await fetch(`${url}/api/fleurs`)).json();
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const fleursAuthentifiees = await (
+    await fetch(`${url}/api/fleurs`, { headers: entetesJwt(session.token) })
+  ).json();
 
-  assert.equal(reponse.status, 200);
-  assert.deepEqual(Object.keys(fleurs[0]), [
-    "id",
-    "nom",
-    "description",
-    "prix_unitaire",
-  ]);
-  assert.equal(typeof fleurs[0].description, "string");
-  assert.equal(typeof fleurs[0].prix_unitaire, "number");
+  assert.deepEqual(Object.keys(fleursPubliques[0]), ["id", "nom", "description"]);
+  assert.equal(fleursAuthentifiees[0].prix_unitaire !== undefined, true);
+});
+
+test("les bouquets ne révèlent ni prix ni likes sans JWT", async (t) => {
+  const { url } = await demarrerServeur(t);
+  const bouquets = await (await fetch(`${url}/api/bouquets`)).json();
+
+  assert.equal(Object.hasOwn(bouquets[0], "prix"), false);
+  assert.equal(Object.hasOwn(bouquets[0], "totalLikes"), false);
+  assert.equal(Object.hasOwn(bouquets[0], "liked"), false);
+  assert.equal(
+    Object.hasOwn(bouquets[0].fleurs[0], "prix_unitaire"),
+    false
+  );
+  assert.equal(
+    (
+      await fetch(`${url}/api/bouquets/1/likes/count`)
+    ).status,
+    401
+  );
 });
 
 test("la création enregistre le bouquet et ses fleurs via Sequelize", async (t) => {
   const { url, models } = await demarrerServeur(t);
-  const fleurs = await (await fetch(`${url}/api/fleurs`)).json();
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const headers = entetesJwt(session.token, true);
+  const fleurs = await (
+    await fetch(`${url}/api/fleurs`, { headers: entetesJwt(session.token) })
+  ).json();
   const rose = fleurs.find((fleur) => fleur.nom === "Rose");
 
   const reponse = await fetch(`${url}/api/bouquets`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       nom: "Bouquet test",
       description: "Deux roses",
@@ -267,7 +325,7 @@ test("la création enregistre le bouquet et ses fleurs via Sequelize", async (t)
 
   const reponseInvalide = await fetch(`${url}/api/bouquets`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       nom: "Composition invalide",
       description: "Fleur inexistante",
@@ -280,12 +338,14 @@ test("la création enregistre le bouquet et ses fleurs via Sequelize", async (t)
 
 test("le routeur gère la lecture, la modification et la suppression d'un bouquet", async (t) => {
   const { url, models } = await demarrerServeur(t);
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const headers = entetesJwt(session.token, true);
   const fleurs = await (await fetch(`${url}/api/fleurs`)).json();
   const rose = fleurs.find((fleur) => fleur.nom === "Rose");
   const tulipe = fleurs.find((fleur) => fleur.nom === "Tulipe");
   const creation = await fetch(`${url}/api/bouquets`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       nom: "Bouquet CRUD",
       description: "Avant modification",
@@ -297,7 +357,7 @@ test("le routeur gère la lecture, la modification et la suppression d'un bouque
 
   const modification = await fetch(`${url}/api/bouquets/${cree.id}`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       nom: "Bouquet modifié",
       description: "Après modification",
@@ -312,15 +372,22 @@ test("le routeur gère la lecture, la modification et la suppression d'un bouque
   assert.equal(modifie.fleurs[0].nom, "Tulipe");
   assert.equal(modifie.fleurs[0].quantite, 3);
 
-  const lecture = await fetch(`${url}/api/bouquets/${cree.id}`);
+  const lecture = await fetch(`${url}/api/bouquets/${cree.id}`, {
+    headers: entetesJwt(session.token),
+  });
   assert.equal((await lecture.json()).description, "Après modification");
   assert.deepEqual(
-    await (await fetch(`${url}/api/bouquets/1/likes/count`)).json(),
+    await (
+      await fetch(`${url}/api/bouquets/1/likes/count`, {
+        headers: entetesJwt(session.token),
+      })
+    ).json(),
     { totalLikes: 1 }
   );
 
   const suppression = await fetch(`${url}/api/bouquets/${cree.id}`, {
     method: "DELETE",
+    headers: entetesJwt(session.token),
   });
   assert.equal(suppression.status, 204);
   assert.equal(await models.Bouquet.findByPk(cree.id), null);
@@ -332,7 +399,11 @@ test("le routeur gère la lecture, la modification et la suppression d'un bouque
 
 test("la suppression préserve les bouquets référencés par les achats", async (t) => {
   const { url } = await demarrerServeur(t);
-  const reponse = await fetch(`${url}/api/bouquets/1`, { method: "DELETE" });
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
+  const reponse = await fetch(`${url}/api/bouquets/1`, {
+    method: "DELETE",
+    headers: entetesJwt(session.token),
+  });
 
   assert.equal(reponse.status, 409);
   assert.match((await reponse.json()).erreur, /historique d'achats/);
@@ -341,12 +412,12 @@ test("la suppression préserve les bouquets référencés par les achats", async
 test("une transaction datée enregistre plusieurs bouquets et leurs quantités", async (t) => {
   const { url, models } = await demarrerServeur(t);
   const utilisateur = await creerUtilisateur(url, "Acheteur Test");
+  const { session } = await authentifier(url, utilisateur.nom_complet);
 
   const reponse = await fetch(`${url}/api/transactions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: entetesJwt(session.token, true),
     body: JSON.stringify({
-      utilisateurId: utilisateur.id,
       bouquets: [
         { bouquetId: 1, quantite: 2 },
         { bouquetId: 2, quantite: 1 },
@@ -374,9 +445,8 @@ test("une transaction datée enregistre plusieurs bouquets et leurs quantités",
 
   const invalide = await fetch(`${url}/api/transactions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: entetesJwt(session.token, true),
     body: JSON.stringify({
-      utilisateurId: utilisateur.id,
       bouquets: [
         { bouquetId: 1, quantite: 1 },
         { bouquetId: 999, quantite: 1 },
@@ -387,30 +457,29 @@ test("une transaction datée enregistre plusieurs bouquets et leurs quantités",
   assert.equal(await models.Achat.count(), 2);
 });
 
-test("une transaction exige une session active et une quantité positive", async (t) => {
+test("une transaction exige un JWT valide et une quantité positive", async (t) => {
   const { url } = await demarrerServeur(t);
   const utilisateur = await creerUtilisateur(url, "Acheteur Test");
+  const { session } = await authentifier(url, utilisateur.nom_complet);
 
   const quantiteInvalide = await fetch(`${url}/api/transactions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: entetesJwt(session.token, true),
     body: JSON.stringify({
-      utilisateurId: utilisateur.id,
       bouquets: [{ bouquetId: 1, quantite: 0 }],
     }),
   });
   assert.equal(quantiteInvalide.status, 400);
 
-  await fetch(`${url}/api/deconnexion`, {
+  await fetch(`${url}/api/user/logout`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ utilisateurId: utilisateur.id }),
+    headers: entetesJwt(session.token, true),
+    body: "{}",
   });
   const deconnecte = await fetch(`${url}/api/transactions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: entetesJwt(session.token, true),
     body: JSON.stringify({
-      utilisateurId: utilisateur.id,
       bouquets: [{ bouquetId: 1, quantite: 1 }],
     }),
   });
@@ -423,13 +492,10 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
     where: { nom_complet: "Employé Démo" },
   });
 
-  const connexion = await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nomComplet: "Employé Démo", motDePasse: "tp2-demo" }),
-  });
-  assert.equal(connexion.status, 200);
-  assert.equal((await connexion.json()).role, "employe");
+  const session1 = (
+    await authentifier(url, "Employé Démo", "tp2-demo")
+  ).session;
+  assert.equal(session1.utilisateur.role, "employe");
 
   const fleur = await models.Fleur.findOne({ where: { nom: "Rose" } });
   const donneesBrouillon = new FormData();
@@ -448,6 +514,7 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
   );
   const sauvegarde = await fetch(`${url}/api/backoffice/brouillons`, {
     method: "POST",
+    headers: entetesJwt(session1.token),
     body: donneesBrouillon,
   });
   assert.equal(sauvegarde.status, 200);
@@ -455,22 +522,23 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
   assert.equal(brouillon.nom, "Bouquet de reprise");
   assert.ok(brouillon.imageUrl);
 
-  await fetch(`${url}/api/deconnexion`, {
+  await fetch(`${url}/api/user/logout`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ utilisateurId: employe.id }),
+    headers: entetesJwt(session1.token, true),
+    body: "{}",
   });
-  await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nomComplet: "Employé Démo", motDePasse: "tp2-demo" }),
-  });
+  const session2 = (
+    await authentifier(url, "Employé Démo", "tp2-demo")
+  ).session;
   const brouillonRepris = await fetch(
-    `${url}/api/backoffice/brouillons/${employe.id}`
+    `${url}/api/backoffice/brouillons/${employe.id}`,
+    { headers: entetesJwt(session2.token) }
   );
   assert.equal((await brouillonRepris.json()).brouillon.nom, "Bouquet de reprise");
 
-  const imageBrouillon = await fetch(`${url}${brouillon.imageUrl}`);
+  const imageBrouillon = await fetch(`${url}${brouillon.imageUrl}`, {
+    headers: entetesJwt(session2.token),
+  });
   assert.equal(imageBrouillon.status, 200);
   assert.equal(imageBrouillon.headers.get("content-type"), "image/png");
 
@@ -484,7 +552,11 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
   );
   const finalisation = await fetch(
     `${url}/api/backoffice/brouillons/${employe.id}/finaliser`,
-    { method: "POST", body: donneesFinalisation }
+    {
+      method: "POST",
+      headers: entetesJwt(session2.token),
+      body: donneesFinalisation,
+    }
   );
   const bouquetCree = await finalisation.json();
   assert.equal(finalisation.status, 201);
@@ -496,7 +568,9 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
     0
   );
 
-  const imageBouquet = await fetch(`${url}${bouquetCree.imageUrl}`);
+  const imageBouquet = await fetch(`${url}${bouquetCree.imageUrl}`, {
+    headers: entetesJwt(session2.token),
+  });
   assert.equal(imageBouquet.status, 200);
   assert.equal(imageBouquet.headers.get("content-type"), "image/png");
 });
@@ -504,15 +578,11 @@ test("le backoffice sauvegarde, reprend et finalise un brouillon avec son image"
 test("un compte client ne peut pas accéder au backoffice", async (t) => {
   const { url, models } = await demarrerServeur(t);
   const client = await models.User.findOne({ where: { nom_complet: "Client Démo" } });
-  const connexion = await fetch(`${url}/api/connexion`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nomComplet: "Client Démo", motDePasse: "tp2-demo" }),
-  });
-  assert.equal(connexion.status, 200);
+  const { session } = await authentifier(url, "Client Démo", "tp2-demo");
 
   const reponse = await fetch(
-    `${url}/api/backoffice/brouillons/${client.id}`
+    `${url}/api/backoffice/brouillons/${client.id}`,
+    { headers: entetesJwt(session.token) }
   );
   assert.equal(reponse.status, 403);
 });
@@ -520,19 +590,20 @@ test("un compte client ne peut pas accéder au backoffice", async (t) => {
 test("un utilisateur peut consulter son historique d'achats seulement connecté", async (t) => {
   const { url } = await demarrerServeur(t);
   const acheteur = await creerUtilisateur(url, "Acheteur historique");
+  const { session } = await authentifier(url, acheteur.nom_complet);
 
   const achat = await fetch(`${url}/api/transactions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: entetesJwt(session.token, true),
     body: JSON.stringify({
-      utilisateurId: acheteur.id,
       bouquets: [{ bouquetId: 1, quantite: 2 }],
     }),
   });
   assert.equal(achat.status, 201);
 
   const historique = await fetch(
-    `${url}/api/utilisateurs/${acheteur.id}/achats`
+    `${url}/api/utilisateurs/${acheteur.id}/achats`,
+    { headers: entetesJwt(session.token) }
   );
   const achats = await historique.json();
   assert.equal(historique.status, 200);
@@ -544,9 +615,10 @@ test("un utilisateur peut consulter son historique d'achats seulement connecté"
 
   await creerUtilisateur(url, "Autre utilisateur");
   const historiquePrive = await fetch(
-    `${url}/api/utilisateurs/${acheteur.id}/achats`
+    `${url}/api/utilisateurs/${acheteur.id}/achats`,
+    { headers: entetesJwt(session.token) }
   );
-  assert.equal(historiquePrive.status, 401);
+  assert.equal(historiquePrive.status, 200);
 });
 
 test("les erreurs de requête restent des réponses JSON", async (t) => {
