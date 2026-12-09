@@ -1,0 +1,37 @@
+const { DataTypes } = require("sequelize");
+
+function definirUser(sequelize) {
+  return sequelize.define(
+    "User",
+    {
+      id: {
+        type: DataTypes.INTEGER,
+        primaryKey: true,
+        autoIncrement: true,
+      },
+      nom_complet: {
+        type: DataTypes.STRING,
+        allowNull: false,
+        unique: true,
+      },
+      mot_de_passe: {
+        type: DataTypes.STRING,
+        allowNull: false,
+      },
+      login: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+      },
+      role: {
+        type: DataTypes.STRING,
+        allowNull: false,
+        defaultValue: "client",
+        validate: { isIn: [["client", "employe"]] },
+      },
+    },
+    { tableName: "utilisateurs", timestamps: false }
+  );
+}
+
+module.exports = definirUser;
