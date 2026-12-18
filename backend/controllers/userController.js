@@ -9,6 +9,13 @@ function utilisateurPublic(utilisateur) {
 }
 
 function createUserController({ models, jwtSecret }) {
+  const optionsCookie = {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+  };
+
   return {
     async authentifier(req, res) {
       const { login, password } = req.body || {};
@@ -29,20 +36,65 @@ function createUserController({ models, jwtSecret }) {
       }
 
       const token = jwt.sign(
-        { sub: String(utilisateur.id), version: utilisateur.token_version },
+        {
+          sub: String(utilisateur.id),
+          version: utilisateur.token_version,
+          role: utilisateur.role,
+        },
         jwtSecret,
-        { expiresIn: "2h" }
+        { expiresIn: "1h" }
       );
-      res.json({ token, utilisateur: utilisateurPublic(utilisateur) });
+      res.cookie("jwt", token, { ...optionsCookie, maxAge: 60 * 60 * 1000 });
+      res.json({ utilisateur: utilisateurPublic(utilisateur) });
     },
 
     profil(req, res) {
       res.json(utilisateurPublic(req.authUser));
     },
 
+    async historique(req, res) {
+      const achats = await models.Achat.findAll({
+        where: { utilisateur_id: req.authUser.id },
+        order: [
+          ["date_transaction", "DESC"],
+          ["id", "DESC"],
+        ],
+        include: [
+          {
+            model: models.Bouquet,
+            as: "bouquets",
+            attributes: ["id", "nom"],
+            through: { attributes: ["quantite", "prix_unitaire"] },
+          },
+        ],
+      });
+
+      res.json(
+        achats.map((achat) => {
+          const bouquets = achat.bouquets.map((bouquet) => ({
+            bouquetId: bouquet.id,
+            nom: bouquet.nom,
+            quantite: bouquet.AchatBouquet.quantite,
+            prixUnitaire: bouquet.AchatBouquet.prix_unitaire,
+          }));
+          return {
+            id: achat.id,
+            dateTransaction: achat.date_transaction,
+            total: bouquets.reduce(
+              (total, bouquet) =>
+                total + bouquet.quantite * bouquet.prixUnitaire,
+              0
+            ),
+            bouquets,
+          };
+        })
+      );
+    },
+
     async deconnecter(req, res) {
       await req.authUser.increment("token_version");
       await req.authUser.update({ login: false });
+      res.clearCookie("jwt", optionsCookie);
       res.json({ ok: true });
     },
   };

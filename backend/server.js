@@ -47,7 +47,12 @@ function createApplication(models, sequelize, jwtSecret) {
       callback(null, true);
     },
   });
-  app.use(cors());
+  app.use(
+    cors({
+      origin: process.env.FRONTEND_ORIGIN || "http://localhost:3000",
+      credentials: true,
+    })
+  );
   app.use(express.json());
   app.use(
     "/api/bouquets",
@@ -451,17 +456,24 @@ function createApplication(models, sequelize, jwtSecret) {
       ],
     });
     res.json(
-      achats.map((achat) => ({
-        id: achat.id,
-        dateTransaction: achat.date_transaction,
-        total: achat.total,
-        bouquets: achat.bouquets.map((bouquet) => ({
+      achats.map((achat) => {
+        const bouquets = achat.bouquets.map((bouquet) => ({
           bouquetId: bouquet.id,
           nom: bouquet.nom,
           quantite: bouquet.AchatBouquet.quantite,
           prixUnitaire: bouquet.AchatBouquet.prix_unitaire,
-        })),
-      }))
+        }));
+        return {
+          id: achat.id,
+          dateTransaction: achat.date_transaction,
+          total: bouquets.reduce(
+            (somme, bouquet) =>
+              somme + bouquet.quantite * bouquet.prixUnitaire,
+            0
+          ),
+          bouquets,
+        };
+      })
     );
     }
   );

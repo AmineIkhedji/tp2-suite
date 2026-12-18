@@ -7,6 +7,8 @@ function createUserRouter({ models, jwtSecret, authentification }) {
 
   router.post("/", controller.authentifier);
   router.get("/", authentification.requise, controller.profil);
+  router.get("/me", authentification.requise, controller.profil);
+  router.get("/achats", authentification.requise, controller.historique);
   router.post("/logout", authentification.requise, controller.deconnecter);
 
   return router;

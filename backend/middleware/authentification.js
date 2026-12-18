@@ -1,20 +1,34 @@
 const jwt = require("jsonwebtoken");
 
 function createAuthentification({ User, jwtSecret }) {
+  const JWT_COOKIE_NAME = "jwt";
+
+  function lireCookie(req) {
+    const cookie = (req.headers.cookie || "")
+      .split(";")
+      .map((element) => element.trim())
+      .find((element) => element.startsWith(`${JWT_COOKIE_NAME}=`));
+    return cookie ? cookie.slice(JWT_COOKIE_NAME.length + 1) : null;
+  }
+
   async function facultative(req, res, next) {
     const autorisation = req.get("authorization");
-    if (!autorisation) {
+    const tokenCookie = lireCookie(req);
+    if (!autorisation && !tokenCookie) {
       return next();
     }
 
-    const correspondance = /^Bearer ([^\s]+)$/i.exec(autorisation);
-    if (!correspondance) {
+    const correspondance = autorisation
+      ? /^Bearer ([^\s]+)$/i.exec(autorisation)
+      : null;
+    const token = correspondance ? correspondance[1] : tokenCookie;
+    if (!token || (autorisation && !correspondance)) {
       return res.status(401).json({ erreur: "Jeton d'authentification invalide." });
     }
 
     let contenu;
     try {
-      contenu = jwt.verify(correspondance[1], jwtSecret);
+      contenu = jwt.verify(token, jwtSecret);
     } catch {
       return res.status(401).json({ erreur: "Jeton d'authentification invalide ou expiré." });
     }
@@ -45,7 +59,19 @@ function createAuthentification({ User, jwtSecret }) {
     });
   }
 
-  return { facultative, requise };
+  function requireRole(role) {
+    return function roleRequis(req, res, next) {
+      if (!req.authUser) {
+        return res.status(401).json({ erreur: "Authentification requise." });
+      }
+      if (req.authUser.role !== role) {
+        return res.status(403).json({ erreur: "Rôle insuffisant." });
+      }
+      return next();
+    };
+  }
+
+  return { facultative, requise, requireRole };
 }
 
 module.exports = createAuthentification;
